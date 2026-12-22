@@ -15,7 +15,7 @@ PROG_NAME=$(basename "$0"); readonly PROG_NAME
 CONFIG_FILE="${SCRIPT_DIR}/restic-backup.conf"
 LOCK_FILE="/tmp/restic-backup.lock"
 HOSTNAME=$(hostname -s)
-RESTIC_HOST=$(hostname 2>/dev/null || uname -n)
+export RESTIC_HOST="${RESTIC_HOST:-$(hostname 2>/dev/null || uname -n)}"
 DUMP_OUT_FD=1
 VERBOSITY_FLAGS=()
 
@@ -628,9 +628,13 @@ run_ls() {
         ls_cmd+=("${filter_paths[@]}")
     fi
     echo -e "${C_DIM}Displaying snapshot contents (use arrow keys to scroll, 'q' to quit)...${C_RESET}"
-    "${ls_cmd[@]}" | less -fR
-    local ls_status; ls_status=${PIPESTATUS[0]}
-    if [ "$ls_status" -ne 0 ]; then
+    local -a pipeline_status
+    if "${ls_cmd[@]}" | less -fR; then
+        pipeline_status=("${PIPESTATUS[@]}")
+    else
+        pipeline_status=("${PIPESTATUS[@]}")
+    fi
+    if [[ "${pipeline_status[0]}" -ne 0 && "${pipeline_status[0]}" -ne 141 ]]; then
         echo -e "${C_RED}Error: Failed to list contents for snapshot '${snapshot_id}'. Please check the ID and paths.${C_RESET}" >&2
         return 1
     fi
@@ -646,9 +650,13 @@ run_find() {
     log_message "Running find with patterns: $*"
     echo -e "${C_DIM}Searching... (use arrow keys to scroll, 'q' to quit)...${C_RESET}"
     local find_stderr; find_stderr=$(mktemp)
-    restic find "$@" 2> >(tee "$find_stderr" >&2) | less -fR
-    local restic_find_status; restic_find_status=${PIPESTATUS[0]}
-    if [ "$restic_find_status" -ne 0 ]; then
+    local -a pipeline_status
+    if restic find "$@" 2> >(tee "$find_stderr" >&2) | less -fR; then
+        pipeline_status=("${PIPESTATUS[@]}")
+    else
+        pipeline_status=("${PIPESTATUS[@]}")
+    fi
+    if [[ "${pipeline_status[0]}" -ne 0 && "${pipeline_status[0]}" -ne 141 ]]; then
         echo -e "${C_RED}Error: Find command failed.${C_RESET}" >&2
         if [ -s "$find_stderr" ]; then
             echo -e "${C_YELLOW}--- restic error output ---${C_RESET}" >&2
@@ -1064,7 +1072,7 @@ run_install_scheduler() {
     read -rp "Enter your choice [1]: " schedule_choice
     schedule_choice=${schedule_choice:-1}
 
-    local systemd_schedule cron_schedule
+    local systemd_schedule="" cron_schedule=""
     case "$schedule_choice" in
         1)
             local daily_time=""
@@ -1689,14 +1697,17 @@ run_restore() {
 }
 
 _handle_restore_ownership() {
-    local restore_dest
-    restore_dest=$(_normalize_path "$1")
+    local restore_dest="$1"
+    local normalized_dest
+    normalized_dest=$(_normalize_path "$restore_dest")
     local dest_user=""
-    if [[ "$restore_dest" == /home/* ]]; then
-        local home_sub="${restore_dest#/home/}"
+    if [[ "$normalized_dest" == /home/* ]]; then
+        local home_sub="${normalized_dest#/home/}"
         home_sub="${home_sub%%/*}"
-        if [[ -n "$home_sub" ]]; then
-            dest_user=$(stat -c %U "/home/$home_sub" 2>/dev/null || printf '%s' "$home_sub")
+        if [[ -n "$home_sub" ]] && id -u "$home_sub" &>/dev/null; then
+            dest_user="$home_sub"
+        elif [[ -n "$home_sub" ]]; then
+            dest_user=$(stat -c %U "/home/$home_sub" 2>/dev/null || true)
         fi
     fi
     if [[ -n "$dest_user" ]] && id -u "$dest_user" &>/dev/null; then
@@ -1745,8 +1756,10 @@ run_background_restore() {
     local snapshot_id="${1:?--background-restore requires a snapshot ID}"
     local restore_dest="${2:?--background-restore requires a destination path}"
     if [[ "$snapshot_id" == "latest" ]]; then
-        snapshot_id=$(restic snapshots --latest 1 --json | jq -r '.[0].id // empty')
-        if [[ -z "$snapshot_id" ]]; then
+        if ! snapshot_id=$(restic snapshots --latest 1 --json | jq -r '.[-1].id // empty'); then
+            echo -e "${C_RED}Error: Failed to resolve the latest snapshot. Aborting.${C_RESET}" >&2
+            exit 1
+        elif [[ -z "$snapshot_id" ]]; then
             echo -e "${C_RED}Error: No snapshots exist in the repository. Cannot restore 'latest'. Aborting.${C_RESET}" >&2
             exit 1
         fi
