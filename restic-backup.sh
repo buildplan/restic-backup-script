@@ -470,7 +470,7 @@ build_backup_command() {
         cmd+=(-o "sftp.connections=${SFTP_CONNECTIONS}")
     fi
     [ -n "${LIMIT_UPLOAD:-}" ] && cmd+=(--limit-upload "${LIMIT_UPLOAD}")
-    cmd+=(backup)
+    cmd+=(backup --host "$RESTIC_BACKUP_HOST")
     [ -n "${READ_CONCURRENCY:-}" ] && cmd+=(--read-concurrency "${READ_CONCURRENCY}")
     [ -n "${BACKUP_TAG:-}" ] && cmd+=(--tag "$BACKUP_TAG")
     [ -n "${COMPRESSION:-}" ] && cmd+=(--compression "$COMPRESSION")
