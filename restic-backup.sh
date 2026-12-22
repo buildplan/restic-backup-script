@@ -1759,7 +1759,7 @@ run_background_restore() {
     local snapshot_id="${1:?--background-restore requires a snapshot ID}"
     local restore_dest="${2:?--background-restore requires a destination path}"
     if [[ "$snapshot_id" == "latest" ]]; then
-        if ! snapshot_id=$(restic snapshots --latest 1 --json --host "$RESTIC_BACKUP_HOST" | jq -r 'sort_by(.time) | last | .id // empty'); then
+        if ! snapshot_id=$(restic snapshots --latest 1 --json | jq -r 'sort_by(.time) | last | .id // empty'); then
             echo -e "${C_RED}Error: Failed to resolve the latest snapshot. Aborting.${C_RESET}" >&2
             exit 1
         elif [[ -z "$snapshot_id" ]]; then
