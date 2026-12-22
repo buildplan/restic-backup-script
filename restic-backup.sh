@@ -15,7 +15,6 @@ PROG_NAME=$(basename "$0"); readonly PROG_NAME
 CONFIG_FILE="${SCRIPT_DIR}/restic-backup.conf"
 LOCK_FILE="/tmp/restic-backup.lock"
 HOSTNAME=$(hostname -s)
-export RESTIC_HOST="${RESTIC_HOST:-$(hostname 2>/dev/null || uname -n)}"
 DUMP_OUT_FD=1
 VERBOSITY_FLAGS=()
 
@@ -359,6 +358,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
+RESTIC_BACKUP_HOST="${RESTIC_HOST:-$(hostname 2>/dev/null || uname -n)}"
 for var in RESTIC_REPOSITORY RESTIC_PASSWORD_FILE BACKUP_SOURCES LOG_FILE; do
     if [ -z "${!var:-}" ]; then
         echo -e "${C_RED}ERROR: Required configuration variable '$var' is not set${C_RESET}" >&2
@@ -503,7 +503,7 @@ run_diff() {
         path_args+=(--path "$p")
     done
     local snapshot_json
-    if ! snapshot_json=$(restic snapshots --latest 2 --json --host "$RESTIC_HOST" "${path_args[@]}"); then
+    if ! snapshot_json=$(restic snapshots --latest 2 --json --host "$RESTIC_BACKUP_HOST" "${path_args[@]}"); then
         echo -e "${C_RED}Error: Failed to list snapshots (host/paths).${C_RESET}" >&2
         log_message "ERROR: restic snapshots --json failed in run_diff."
         return 1
@@ -909,6 +909,9 @@ run_preflight_checks() {
             _pf_step "Validating ${var} ('${value}')..."
             if ! [[ "$value" =~ ^[0-9]+$ ]]; then
                 handle_failure "${var} must be a non-negative integer, but got: '${value}'"
+            fi
+            if [[ "$var" == "LOG_LEVEL" && ! "$value" =~ ^[0-3]$ ]]; then
+                handle_failure "LOG_LEVEL must be between 0 and 3, but got: '${value}'"
             fi
             _pf_ok
         fi
@@ -1371,7 +1374,7 @@ run_backup() {
     if grep -qE "^snapshot [a-f0-9]+ saved$" "$backup_log" 2>/dev/null; then
         snapshot_id=$(grep -E -o "^snapshot [a-f0-9]+ saved$" "$backup_log" | tail -1 | awk '{print $2}')
     elif [[ "$restic_status" -eq 0 || "$restic_status" -eq 3 ]]; then
-        snapshot_id=$(restic snapshots --latest 1 --json --host "$RESTIC_HOST" 2>/dev/null | jq -r '.[0].id // empty' 2>/dev/null || true)
+        snapshot_id=$(restic snapshots --latest 1 --json --host "$RESTIC_BACKUP_HOST" 2>/dev/null | jq -r 'sort_by(.time) | last | .id // empty' 2>/dev/null || true)
     fi
 
     local files_new files_changed files_unmodified
@@ -1477,7 +1480,7 @@ run_forget() {
     if [ "${FORGET_GROUP_BY+set}" = "set" ]; then
         forget_cmd+=(--group-by "$FORGET_GROUP_BY")
     fi
-    [ "${FORGET_HOST_ONLY:-false}" = "true" ] && forget_cmd+=(--host "$RESTIC_HOST")
+    [ "${FORGET_HOST_ONLY:-false}" = "true" ] && forget_cmd+=(--host "$RESTIC_BACKUP_HOST")
     [ -n "${FORGET_TAG:-}" ] && forget_cmd+=(--tag "$FORGET_TAG")
     [ "${PRUNE_AFTER_FORGET:-true}" = "true" ] && forget_cmd+=(--prune)
     if _run_and_log run_with_priority "${forget_cmd[@]}"; then
@@ -1756,7 +1759,7 @@ run_background_restore() {
     local snapshot_id="${1:?--background-restore requires a snapshot ID}"
     local restore_dest="${2:?--background-restore requires a destination path}"
     if [[ "$snapshot_id" == "latest" ]]; then
-        if ! snapshot_id=$(restic snapshots --latest 1 --json | jq -r '.[-1].id // empty'); then
+        if ! snapshot_id=$(restic snapshots --latest 1 --json --host "$RESTIC_BACKUP_HOST" | jq -r 'sort_by(.time) | last | .id // empty'); then
             echo -e "${C_RED}Error: Failed to resolve the latest snapshot. Aborting.${C_RESET}" >&2
             exit 1
         elif [[ -z "$snapshot_id" ]]; then
