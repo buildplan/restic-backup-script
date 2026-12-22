@@ -1,38 +1,30 @@
 #!/usr/bin/env bash
 
 # =================================================================
-#           Restic Backup Script v0.49 - 2026.11.19
+#           Restic Backup Script v0.50 - 2026.12.22
 # =================================================================
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 
 # --- Script Constants ---
-SCRIPT_VERSION="0.49"
+SCRIPT_VERSION="0.50"
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 PROG_NAME=$(basename "$0"); readonly PROG_NAME
 CONFIG_FILE="${SCRIPT_DIR}/restic-backup.conf"
 LOCK_FILE="/tmp/restic-backup.lock"
 HOSTNAME=$(hostname -s)
+RESTIC_HOST=$(hostname 2>/dev/null || uname -n)
+DUMP_OUT_FD=1
+VERBOSITY_FLAGS=()
 
 # --- Color Palette ---
 if [ -t 1 ]; then
-    C_RESET=$'\e[0m'
-    C_BOLD=$'\e[1m'
-    C_DIM=$'\e[2m'
-    C_RED=$'\e[0;31m'
-    C_GREEN=$'\e[0;32m'
-    C_YELLOW=$'\e[0;33m'
-    C_CYAN=$'\e[0;36m'
+    C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'; C_DIM=$'\e[2m'
+    C_RED=$'\e[0;31m'; C_GREEN=$'\e[0;32m'; C_YELLOW=$'\e[0;33m'; C_CYAN=$'\e[0;36m'
 else
-    C_RESET=''
-    C_BOLD=''
-    C_DIM=''
-    C_RED=''
-    C_GREEN=''
-    C_YELLOW=''
-    C_CYAN=''
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_CYAN=''
 fi
 
 display_help() {
@@ -116,8 +108,8 @@ done
 
 # --- Ensure running as root ---
 if [[ $EUID -ne 0 ]]; then
-    echo -e "${C_BOLD}${C_YELLOW}This script requires root privileges.${C_RESET}"
-    echo -e "${C_YELLOW}Re-running with sudo...${C_RESET}"
+    echo -e "${C_BOLD}${C_YELLOW}This script requires root privileges.${C_RESET}" >&2
+    echo -e "${C_YELLOW}Re-running with sudo...${C_RESET}" >&2
     exec sudo "$0" "$@"
 fi
 
@@ -125,38 +117,34 @@ fi
 # RESTIC AND SCRIPT SELF-UPDATE FUNCTIONS
 # =================================================================
 
+_gh_api() {
+    local url="$1"
+    local -a args=(-fsSL --max-time 15 -H "Cache-Control: no-cache" -H "Pragma: no-cache")
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    fi
+    curl "${args[@]}" "$url" 2>/dev/null || true
+}
+
 import_restic_key() {
-    local fpr servers debian_keyring
-
-    # Official Fingerprint
-    fpr="CF8F18F2844575973F79D4E191A6868BD3F7A907"
-
-    # 1. Check local user keyring first
+    local fpr="CF8F18F2844575973F79D4E191A6868BD3F7A907"
+    local server debian_keyring="/usr/share/keyrings/restic-archive-keyring.gpg"
     if gpg --list-keys "$fpr" >/dev/null 2>&1; then
         return 0
     fi
-
     echo "Restic PGP key not found. Attempting import..."
-
-    # 2. Attempt Direct Download from Restic.net
     echo "Attempting direct download from restic.net..."
-    if curl -sL "https://restic.net/gpg-key-alex.asc" | gpg --import >/dev/null 2>&1; then
-         echo "Key imported successfully via direct download."
-         return 0
+    if curl -fsSL --max-time 15 "https://restic.net/gpg-key-alex.asc" 2>/dev/null | gpg --import >/dev/null 2>&1; then
+        echo "Key imported successfully via direct download."
+        return 0
     fi
-
-    # 3. Try Keyservers
-    servers=( "hkps://keyserver.ubuntu.com" "hkps://keys.openpgp.org" "hkps://pgp.mit.edu" )
-    for server in "${servers[@]}"; do
+    for server in "hkps://keyserver.ubuntu.com" "hkps://keys.openpgp.org" "hkps://pgp.mit.edu"; do
         echo "Attempting to fetch from $server..."
         if gpg --keyserver "$server" --recv-keys "$fpr" >/dev/null 2>&1; then
             echo "Key imported successfully from $server."
             return 0
         fi
     done
-
-    # 4. Check System Keyring (Distro specific)
-    debian_keyring="/usr/share/keyrings/restic-archive-keyring.gpg"
     if [[ -f "$debian_keyring" ]]; then
         echo "Checking system keyring..."
         if gpg --no-default-keyring --keyring "$debian_keyring" --export "$fpr" | gpg --import >/dev/null 2>&1; then
@@ -164,7 +152,6 @@ import_restic_key() {
             return 0
         fi
     fi
-
     echo -e "${C_RED}Failed to import restic PGP key from all sources.${C_RESET}" >&2
     return 1
 }
@@ -197,17 +184,14 @@ check_and_install_restic() {
         exit 1
     fi
     local release_info
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        release_info=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/restic/restic/releases/latest")
-    else
-        release_info=$(curl -s "https://api.github.com/repos/restic/restic/releases/latest")
-    fi
+    release_info=$(_gh_api "https://api.github.com/repos/restic/restic/releases/latest")
     if [ -z "$release_info" ]; then
         echo -e "${C_YELLOW}Could not fetch latest restic version info from GitHub. Skipping check.${C_RESET}"
         return 0
     fi
-    local latest_version
-    latest_version=$(echo "$release_info" | jq -r '.tag_name | sub("^v"; "")')
+    local latest_tag latest_version
+    latest_tag=$(jq -r '.tag_name // empty' <<<"$release_info" 2>/dev/null) || latest_tag=""
+    latest_version="${latest_tag#v}"
     if [ -z "$latest_version" ]; then
         echo -e "${C_YELLOW}Could not parse latest restic version from GitHub. Skipping check.${C_RESET}"
         return 0
@@ -222,7 +206,7 @@ check_and_install_restic() {
     fi
 
     local release_notes
-    release_notes=$(echo "$release_info" | jq -r '.body')
+    release_notes=$(jq -r '.body // empty' <<<"$release_info" 2>/dev/null) || release_notes=""
     display_update_info "Restic" "$local_version" "$latest_version" "$release_notes"
 
     if [ -t 1 ]; then
@@ -241,7 +225,8 @@ check_and_install_restic() {
     fi
     local temp_binary temp_checksums temp_signature
     temp_binary=$(mktemp) && temp_checksums=$(mktemp) && temp_signature=$(mktemp)
-    trap 'rm -f "$temp_binary" "$temp_checksums" "$temp_signature"' RETURN
+    # shellcheck disable=SC2064
+    trap "rm -f $(printf '%q ' "$temp_binary" "$temp_checksums" "$temp_signature"); trap - RETURN" RETURN
     local arch
     arch=$(uname -m)
     local arch_suffix=""
@@ -259,7 +244,10 @@ check_and_install_restic() {
     if ! curl "${curl_opts[@]}" -o "$temp_checksums" "${base_url}/SHA256SUMS"; then echo "Download failed"; return 1; fi
     if ! curl "${curl_opts[@]}" -o "$temp_signature" "${base_url}/SHA256SUMS.asc"; then echo "Download failed"; return 1; fi
     echo "Verifying checksum signature..."
-    if ! gpg --verify "$temp_signature" "$temp_checksums" >/dev/null 2>&1; then
+    local restic_fpr="CF8F18F2844575973F79D4E191A6868BD3F7A907"
+    local gpg_status=""
+    if ! gpg_status=$(gpg --status-fd 1 --verify "$temp_signature" "$temp_checksums" 2>/dev/null) ||
+       ! awk -v fpr="$restic_fpr" '$1=="[GNUPG:]" && $2=="VALIDSIG" && ($3==fpr || $12==fpr) {ok=1} END {exit !ok}' <<<"$gpg_status"; then
         echo -e "${C_RED}FATAL: Invalid signature on SHA256SUMS. Aborting.${C_RESET}" >&2
         return 1
     fi
@@ -276,7 +264,7 @@ check_and_install_restic() {
     echo -e "${C_GREEN}✅ Restic binary checksum is valid.${C_RESET}"
     echo "Decompressing and installing to /usr/local/bin/restic..."
     if bunzip2 -c "$temp_binary" > /usr/local/bin/restic.tmp; then
-        chmod +x /usr/local/bin/restic.tmp
+        chmod 755 /usr/local/bin/restic.tmp
         mv /usr/local/bin/restic.tmp /usr/local/bin/restic
         if [[ "$IS_SELINUX_DISTRO" == "true" ]] && command -v restorecon &>/dev/null; then
             echo "Applying SELinux context to binary..."
@@ -284,7 +272,9 @@ check_and_install_restic() {
         fi
         echo -e "${C_GREEN}✅ Restic version $latest_version installed successfully.${C_RESET}"
     else
+        rm -f /usr/local/bin/restic.tmp
         echo -e "${C_RED}Installation failed.${C_RESET}" >&2
+        return 1
     fi
 }
 
@@ -297,33 +287,34 @@ check_for_script_update() {
         return 0
     fi
     echo -e "${C_BOLD}--- Checking for script updates ---${C_RESET}"
-    local SCRIPT_API_URL="https://api.github.com/repos/buildplan/restic-backup-script/releases/latest"
     local release_info
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        release_info=$(curl -sL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$SCRIPT_API_URL")
-    else
-        release_info=$(curl -sL -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$SCRIPT_API_URL")
+    release_info=$(_gh_api "https://api.github.com/repos/buildplan/restic-backup-script/releases/latest")
+    local remote_tag remote_version
+    remote_tag=$(jq -r '.tag_name // empty' <<<"$release_info" 2>/dev/null) || remote_tag=""
+    remote_version="${remote_tag#v}"
+    if [ -z "$remote_version" ]; then
+        echo -e "${C_YELLOW}Could not fetch latest script version info from GitHub. Skipping check.${C_RESET}"
+        return 0
     fi
-    local remote_version
-    remote_version=$(echo "$release_info" | jq -r '.tag_name | sub("^v"; "")')
-    if [ -z "$remote_version" ] || [[ "$remote_version" == "$SCRIPT_VERSION" ]]; then
+    if [[ "$remote_version" == "$SCRIPT_VERSION" ]]; then
         echo -e "${C_GREEN}✅ Script is up to date (version $SCRIPT_VERSION).${C_RESET}"
         return 0
     fi
     local release_notes
-    release_notes=$(echo "$release_info" | jq -r '.body // "Could not retrieve release notes."')
+    release_notes=$(jq -r '.body // "Could not retrieve release notes."' <<<"$release_info" 2>/dev/null) || release_notes="Could not retrieve release notes."
     display_update_info "this script" "$SCRIPT_VERSION" "$remote_version" "$release_notes"
     read -rp "Would you like to download and update now? (y/n): " confirm
     if [[ ! "$confirm" =~ ^[yY]$ ]]; then
         echo "Skipping update."
         return 0
     fi
-    local SCRIPT_URL="https://raw.githubusercontent.com/buildplan/restic-backup-script/main/restic-backup.sh"
+    local SCRIPT_URL="https://raw.githubusercontent.com/buildplan/restic-backup-script/${remote_tag}/restic-backup.sh"
     local CHECKSUM_URL="${SCRIPT_URL}.sha256"
     local temp_script temp_checksum
     temp_script=$(mktemp)
     temp_checksum=$(mktemp)
-    trap 'rm -f "$temp_script" "$temp_checksum"' RETURN
+    # shellcheck disable=SC2064
+    trap "rm -f $(printf '%q ' "$temp_script" "$temp_checksum"); trap - RETURN" RETURN
     local curl_opts=(-sL --fail --retry 3 --retry-delay 2 -H "Cache-Control: no-cache" -H "Pragma: no-cache")
     echo "Downloading script update from raw file URL..."
     if ! curl "${curl_opts[@]}" -o "$temp_script"   "$SCRIPT_URL";    then echo "Download failed"; return 1; fi
@@ -347,8 +338,9 @@ check_for_script_update() {
         echo -e "${C_RED}Downloaded file does not appear to be a valid script. Aborting update.${C_RESET}" >&2
         return 1
     fi
-    chmod +x "$temp_script"
+    chmod --reference="$0" "$temp_script" 2>/dev/null || chmod 755 "$temp_script"
     mv "$temp_script" "$0"
+    rm -f "$temp_checksum"
     if [ -n "${SUDO_USER:-}" ] && [[ "$SCRIPT_DIR" != /root* ]]; then
         chown "${SUDO_USER}:${SUDO_GID:-$SUDO_USER}" "$0"
     fi
@@ -366,13 +358,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
-REQUIRED_VARS=(
-    "RESTIC_REPOSITORY"
-    "RESTIC_PASSWORD_FILE"
-    "BACKUP_SOURCES"
-    "LOG_FILE"
-)
-for var in "${REQUIRED_VARS[@]}"; do
+for var in RESTIC_REPOSITORY RESTIC_PASSWORD_FILE BACKUP_SOURCES LOG_FILE; do
     if [ -z "${!var:-}" ]; then
         echo -e "${C_RED}ERROR: Required configuration variable '$var' is not set${C_RESET}" >&2
         exit 1
@@ -391,37 +377,21 @@ detect_distro() {
     else
         OS_NAME=$(uname -s)
     fi
+    IS_SELINUX_DISTRO=false
     case "$OS_NAME" in
         fedora|rhel|centos|almalinux|rocky|amzn)
-            # RHEL / Fedora based
             MISSING_PKG_HINT="sudo dnf install restic curl gnupg bzip2 less jq util-linux"
-            IS_SELINUX_DISTRO=true
-            ;;
+            IS_SELINUX_DISTRO=true ;;
         debian|ubuntu|pop|mint|kali|raspbian|elementary)
-            # Debian / Ubuntu based
-            MISSING_PKG_HINT="sudo apt-get install restic curl gnupg bzip2 less jq"
-            IS_SELINUX_DISTRO=false
-            ;;
+            MISSING_PKG_HINT="sudo apt-get install restic curl gnupg bzip2 less jq" ;;
         arch|manjaro|endeavouros|garuda)
-            # Arch based ( # i don't use arch btw :)
-            MISSING_PKG_HINT="sudo pacman -S restic curl gnupg bzip2 less jq"
-            IS_SELINUX_DISTRO=false
-            ;;
+            MISSING_PKG_HINT="sudo pacman -S restic curl gnupg bzip2 less jq" ;;
         opensuse*|sles)
-            # OpenSUSE
-            MISSING_PKG_HINT="sudo zypper install restic curl gpg2 bzip2 less jq"
-            IS_SELINUX_DISTRO=false
-            ;;
+            MISSING_PKG_HINT="sudo zypper install restic curl gpg2 bzip2 less jq" ;;
         alpine)
-            # Alpine
-            MISSING_PKG_HINT="sudo apk add restic curl gnupg bzip2 less jq util-linux # (Ensure community repo is enabled)"
-            IS_SELINUX_DISTRO=false
-            ;;
+            MISSING_PKG_HINT="sudo apk add restic curl gnupg bzip2 less jq util-linux # (Ensure community repo is enabled)" ;;
         *)
-            # Fallback for unknown systems
-            MISSING_PKG_HINT="Please install manually: restic curl gnupg bzip2 less jq util-linux"
-            IS_SELINUX_DISTRO=false
-            ;;
+            MISSING_PKG_HINT="Please install manually: restic curl gnupg bzip2 less jq util-linux" ;;
     esac
 }
 
@@ -436,19 +406,65 @@ log_message() {
     fi
 }
 
+_is_array() {
+    [[ "$(declare -p "$1" 2>/dev/null)" =~ ^declare\ -[a-zA-Z]*a ]]
+}
+
+_normalize_path() {
+    local path="$1"
+    local -a parts=() out=()
+    local part IFS='/'
+    read -r -a parts <<<"$path"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|".") ;;
+            "..")
+                if (( ${#out[@]} > 0 )); then
+                    unset 'out[${#out[@]}-1]'
+                    out=("${out[@]}")
+                fi
+                ;;
+            *) out+=("$part") ;;
+        esac
+    done
+    if (( ${#out[@]} == 0 )); then
+        printf '/\n'
+    else
+        printf '/%s' "${out[@]}"
+        printf '\n'
+    fi
+}
+
+_stdout_is_logfile() {
+    [[ -f "$LOG_FILE" && /dev/fd/1 -ef "$LOG_FILE" ]]
+}
+
+_run_and_log() {
+    if _stdout_is_logfile; then
+        "$@" 2>&1
+    else
+        "$@" 2>&1 | tee -a "$LOG_FILE"
+    fi
+}
+
 handle_crash() {
     local exit_code=$?
     local line_num=$1
-    log_message "FATAL: Script terminated unexpectedly on line $line_num with exit code $exit_code."
+    local failed_cmd=${2:-}
+    if [[ $BASH_SUBSHELL -ne 0 || -n "${_CRASH_NOTIFIED:-}" || "$failed_cmd" == return || "$failed_cmd" == "return "* ]]; then
+        return 0
+    fi
+    _CRASH_NOTIFIED=1
+    log_message "FATAL: Script terminated unexpectedly on line $line_num with exit code $exit_code." || true
     send_notification "Backup Crashed: $HOSTNAME" "x" \
         "${NTFY_PRIORITY_FAILURE}" "failure" "Backup script terminated unexpectedly on line $line_num."
 }
 
 build_backup_command() {
     local cmd=(restic)
-    local -a v_flags
-    read -ra v_flags <<< "$(get_verbosity_flags)"
-    cmd+=("${v_flags[@]}")
+    if (( ${#VERBOSITY_FLAGS[@]} > 0 )); then
+        cmd+=("${VERBOSITY_FLAGS[@]}")
+    fi
     if [ -n "${SFTP_CONNECTIONS:-}" ]; then
         cmd+=(-o "sftp.connections=${SFTP_CONNECTIONS}")
     fi
@@ -465,7 +481,7 @@ build_backup_command() {
     if [ "${EXCLUDE_CLOUD_FILES:-false}" = "true" ]; then
         cmd+=(--exclude-cloud-files)
     fi
-    if declare -p EXCLUDE_IF_PRESENT 2>/dev/null | grep -q "declare -a"; then
+    if _is_array EXCLUDE_IF_PRESENT; then
         for f in "${EXCLUDE_IF_PRESENT[@]}"; do
             cmd+=(--exclude-if-present "$f")
         done
@@ -486,7 +502,7 @@ run_diff() {
         path_args+=(--path "$p")
     done
     local snapshot_json
-    if ! snapshot_json=$(restic snapshots --latest 2 --json --host "$HOSTNAME" "${path_args[@]}"); then
+    if ! snapshot_json=$(restic snapshots --latest 2 --json --host "$RESTIC_HOST" "${path_args[@]}"); then
         echo -e "${C_RED}Error: Failed to list snapshots (host/paths).${C_RESET}" >&2
         log_message "ERROR: restic snapshots --json failed in run_diff."
         return 1
@@ -653,7 +669,7 @@ run_dump() {
     local snapshot_id="$1"
     local file_path="$2"
     log_message "Dumping file: $file_path from snapshot $snapshot_id"
-    if ! restic dump "$snapshot_id" "$file_path"; then
+    if ! restic dump "$snapshot_id" "$file_path" >&"$DUMP_OUT_FD"; then
         log_message "ERROR: Failed to dump file $file_path from $snapshot_id"
         echo -e "${C_RED}❌ Failed to dump file. Check snapshot ID and path.${C_RESET}" >&2
         return 1
@@ -662,336 +678,266 @@ run_dump() {
     echo -e "${C_DIM}   (File content was sent to stdout for redirection)${C_RESET}" >&2
 }
 
+_post_webhook() {
+    local name="$1" url="$2" payload="$3"
+    if ! curl -fsS --max-time 15 -H "Content-Type: application/json" -d "$payload" "$url" >/dev/null 2>>"$LOG_FILE"; then
+        log_message "WARNING: Failed to send ${name} notification."
+    fi
+}
+
 send_ntfy() {
-    local title="$1"
-    local tags="$2"
-    local priority="$3"
-    local message="$4"
+    local title="$1" tags="$2" priority="$3" message="$4"
     if [[ "${NTFY_ENABLED:-false}" != "true" ]] || [ -z "${NTFY_TOKEN:-}" ] || [ -z "${NTFY_URL:-}" ]; then
         return 0
     fi
-    local safe_title
-    safe_title=$(echo "$title" | jq -R -r 'sub("\n"; " "; "g")')
-    curl -s --max-time 15 \
+    local safe_title="${title//$'\r'/}"
+    safe_title="${safe_title//$'\n'/ }"
+    if ! curl -fsS --max-time 15 \
         -u ":$NTFY_TOKEN" \
         -H "Title: $safe_title" \
         -H "Tags: $tags" \
         -H "Priority: $priority" \
         -d "$message" \
-        "$NTFY_URL" >/dev/null 2>>"$LOG_FILE"
+        "$NTFY_URL" >/dev/null 2>>"$LOG_FILE"; then
+        log_message "WARNING: Failed to send ntfy notification."
+    fi
 }
 
 send_discord() {
-    local title="$1"
-    local status="$2"
-    local message="$3"
+    local title="$1" status="$2" message="$3"
     if [[ "${DISCORD_ENABLED:-false}" != "true" ]] || [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
         return 0
     fi
-    local color
+    local color=9807270
     case "$status" in
         success) color=3066993 ;;
         warning) color=16776960 ;;
         failure) color=15158332 ;;
-        *) color=9807270 ;;
     esac
     local json_payload
-    json_payload=$(jq -n \
-                  --arg title "$title" \
-                  --arg desc "$message" \
-                  --argjson color "$color" \
-                  --arg ts "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-                  '{embeds: [{title: $title, description: $desc, color: $color, timestamp: $ts}]}')
-    curl -s --max-time 15 \
-        -H "Content-Type: application/json" \
-        -d "$json_payload" \
-        "$DISCORD_WEBHOOK_URL" >/dev/null 2>>"$LOG_FILE"
+    json_payload=$(jq -n --arg title "$title" --arg desc "$message" --argjson color "$color" \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+        '{embeds: [{title: $title, description: $desc, color: $color, timestamp: $ts}]}')
+    _post_webhook "Discord" "$DISCORD_WEBHOOK_URL" "$json_payload"
 }
 
 send_teams() {
-    local title="$1"
-    local status="$2"
-    local message="$3"
-
+    local title="$1" status="$2" message="$3"
     if [[ "${TEAMS_ENABLED:-false}" != "true" ]] || [ -z "${TEAMS_WEBHOOK_URL:-}" ]; then
         return 0
     fi
-    local color
+    local color="default"
     case "$status" in
         success) color="good" ;;
         warning) color="warning" ;;
         failure) color="attention" ;;
-        *) color="default" ;;
     esac
     local json_payload
-    json_payload=$(jq -n \
-                  --arg title "$title" \
-                  --arg msg "$message" \
-                  --arg color "$color" \
-                  '{
-                    type: "message",
-                    attachments: [{
-                      contentType: "application/vnd.microsoft.card.adaptive",
-                      content: {
-                        type: "AdaptiveCard",
-                        version: "1.4",
-                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-                        body: [
-                          {
-                            type: "TextBlock",
-                            text: $title,
-                            weight: "bolder",
-                            size: "large",
-                            wrap: true,
-                            color: $color
-                          },
-                          {
-                            type: "TextBlock",
-                            text: $msg,
-                            wrap: true,
-                            separator: true
-                          }
-                        ],
-                        msteams: { width: "full", entities: [] }
-                      }
-                    }]
-                  }')
-    curl -s --max-time 15 \
-        -H "Content-Type: application/json" \
-        -d "$json_payload" \
-        "$TEAMS_WEBHOOK_URL" >/dev/null 2>>"$LOG_FILE"
+    json_payload=$(jq -n --arg title "$title" --arg msg "$message" --arg color "$color" '{
+        type: "message",
+        attachments: [{
+            contentType: "application/vnd.microsoft.card.adaptive",
+            content: {
+                type: "AdaptiveCard", version: "1.4",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                body: [
+                    {type: "TextBlock", text: $title, weight: "bolder", size: "large", wrap: true, color: $color},
+                    {type: "TextBlock", text: $msg, wrap: true, separator: true}
+                ],
+                msteams: {width: "full", entities: []}
+            }
+        }]
+    }')
+    _post_webhook "Teams" "$TEAMS_WEBHOOK_URL" "$json_payload"
 }
 
 send_slack() {
-    local title="$1"
-    local status="$2"
-    local message="$3"
+    local title="$1" status="$2" message="$3"
     if [[ "${SLACK_ENABLED:-false}" != "true" ]] || [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
         return 0
     fi
-    local color
+    local color="#808080"
     case "$status" in
         success) color="#36a64f" ;;
         warning) color="#ffa500" ;;
         failure) color="#d50200" ;;
-        *) color="#808080" ;;
     esac
     local json_payload
-    json_payload=$(jq -n \
-                  --arg title "$title" \
-                  --arg msg "$message" \
-                  --arg color "$color" \
-                  '{
-                    attachments: [
-                        {
-                            color: $color,
-                            blocks: [
-                                {
-                                    type: "header",
-                                    text: {
-                                        type: "plain_text",
-                                        text: $title,
-                                        emoji: true
-                                    }
-                                },
-                                {
-                                    type: "section",
-                                    text: {
-                                        type: "mrkdwn",
-                                        text: $msg
-                                    }
-                                }
-                            ]
-                        }
-                    ]
-                  }')
-    curl -s --max-time 15 \
-        -H "Content-Type: application/json" \
-        -d "$json_payload" \
-        "$SLACK_WEBHOOK_URL" >/dev/null 2>>"$LOG_FILE"
+    json_payload=$(jq -n --arg title "$title" --arg msg "$message" --arg color "$color" '{
+        attachments: [{
+            color: $color,
+            blocks: [
+                {type: "header", text: {type: "plain_text", text: $title, emoji: true}},
+                {type: "section", text: {type: "mrkdwn", text: $msg}}
+            ]
+        }]
+    }')
+    _post_webhook "Slack" "$SLACK_WEBHOOK_URL" "$json_payload"
 }
 
 send_notification() {
-    local title="$1"
-    local tags="$2"
-    local ntfy_priority="$3"
-    local discord_status="$4"
-    local message="$5"
+    local title="$1" tags="$2" ntfy_priority="$3" discord_status="$4" message="$5"
     send_ntfy "$title" "$tags" "$ntfy_priority" "$message"
     send_discord "$title" "$discord_status" "$message"
     send_slack "$title" "$discord_status" "$message"
     send_teams "$title" "$discord_status" "$message"
 }
 
+ping_healthchecks() {
+    local run_status="$1"
+    if [[ -z "${HEALTHCHECKS_URL:-}" ]]; then
+        return 0
+    fi
+    if [[ "$run_status" -eq 0 ]]; then
+        log_message "Pinging Healthchecks.io to signal successful run."
+        if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}" >/dev/null 2>>"$LOG_FILE"; then
+            log_message "WARNING: Healthchecks.io success ping failed."
+            send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
+                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io after successful backup."
+        fi
+    else
+        log_message "Pinging Healthchecks.io with failure signal."
+        if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}/fail" >/dev/null 2>>"$LOG_FILE"; then
+            log_message "WARNING: Healthchecks.io failure ping failed."
+            send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
+                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io /fail endpoint after backup failure."
+        fi
+    fi
+}
+
 setup_environment() {
-    # Handle Fallback Routing
     if [[ "${USE_FALLBACK:-false}" == "true" ]]; then
         if [ -z "${RESTIC_FALLBACK_REPOSITORY:-}" ]; then
             echo -e "${C_RED}ERROR: --fallback flag used, but RESTIC_FALLBACK_REPOSITORY is not set in config.${C_RESET}" >&2
             exit 1
         fi
         export RESTIC_REPOSITORY="${RESTIC_FALLBACK_REPOSITORY}"
-        if [ -n "${RESTIC_FALLBACK_PASSWORD_FILE:-}" ]; then
-            export RESTIC_PASSWORD_FILE="${RESTIC_FALLBACK_PASSWORD_FILE}"
-        else
-            export RESTIC_PASSWORD_FILE # Fallback to primary password
-        fi
+        export RESTIC_PASSWORD_FILE="${RESTIC_FALLBACK_PASSWORD_FILE:-$RESTIC_PASSWORD_FILE}"
         log_message "FALLBACK MODE ENGAGED: Routing to $RESTIC_REPOSITORY"
         echo -e "${C_YELLOW}⚠️  Running in FALLBACK mode. Using alternate repository.${C_RESET}"
     else
-        export RESTIC_REPOSITORY
-        export RESTIC_PASSWORD_FILE
+        export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
     fi
-
-    if [ -n "${GOMAXPROCS_LIMIT:-}" ]; then
-        export GOMAXPROCS="${GOMAXPROCS_LIMIT}"
-    fi
-
-    # Enable progress bar for interactive --verbose runs
+    [ -n "${GOMAXPROCS_LIMIT:-}" ] && export GOMAXPROCS="${GOMAXPROCS_LIMIT}"
     if [[ "${VERBOSE_MODE:-false}" == "true" ]] && [ -t 1 ]; then
-        local fps_rate="${PROGRESS_FPS_RATE:-4}"
-        export RESTIC_PROGRESS_FPS="${fps_rate}"
+        export RESTIC_PROGRESS_FPS="${PROGRESS_FPS_RATE:-4}"
     fi
-
     if [ -n "${RESTIC_CACHE_DIR:-}" ]; then
-        export RESTIC_CACHE_DIR
+        export RESTIC_CACHE_DIR TMPDIR="${RESTIC_CACHE_DIR}"
         mkdir -p "$RESTIC_CACHE_DIR"
-        export TMPDIR="${RESTIC_CACHE_DIR}"
     fi
-
-    if [ -n "${PACK_SIZE:-}" ]; then
-        export RESTIC_PACK_SIZE="${PACK_SIZE}"
-    fi
-
-    if [ -n "${COMPRESSION:-}" ]; then
-        export RESTIC_COMPRESSION="${COMPRESSION}"
-    fi
+    [ -n "${PACK_SIZE:-}" ] && export RESTIC_PACK_SIZE="${PACK_SIZE}"
+    [ -n "${COMPRESSION:-}" ] && export RESTIC_COMPRESSION="${COMPRESSION}"
     if [ -n "${EXCLUDE_PATTERNS:-}" ]; then
         EXCLUDE_TEMP_FILE=$(mktemp)
         echo "$EXCLUDE_PATTERNS" | tr ' ' '\n' > "$EXCLUDE_TEMP_FILE"
     fi
+    setup_verbosity_flags
 }
 
 cleanup() {
-    [ -n "${EXCLUDE_TEMP_FILE:-}" ] && rm -f "$EXCLUDE_TEMP_FILE"
-    if [ -n "${LOCK_FD:-}" ]; then
-        flock -u "$LOCK_FD"
-    fi
-    if [ -n "$(jobs -p)" ]; then
-        pkill -P $$ || true
+    trap - ERR
+    if [[ -n "${EXCLUDE_TEMP_FILE:-}" ]]; then
+        rm -f "$EXCLUDE_TEMP_FILE"
     fi
 }
 
 run_preflight_checks() {
     local mode="${1:-backup}"
     local verbosity="${2:-quiet}"
-    # Helper function for failure
+    _pf_section() { [[ "$verbosity" != "verbose" ]] || echo -e "\n  ${C_DIM}- $1${C_RESET}"; }
+    _pf_step()    { [[ "$verbosity" != "verbose" ]] || printf "    %-65s" "$1"; }
+    _pf_ok()      { [[ "$verbosity" != "verbose" ]] || echo -e "[${C_GREEN}  OK  ${C_RESET}]"; }
     handle_failure() {
-        local error_message="$1"
-        local exit_code="${2:-1}"
-        local notification_title="Pre-flight Check FAILED: $HOSTNAME"
+        local error_message="$1" exit_code="${2:-1}"
         local full_error_message="ERROR: $error_message"
         log_message "$full_error_message"
         [[ "$verbosity" == "verbose" ]] && echo -e "[${C_RED} FAIL ${C_RESET}]"
         echo -e "${C_RED}$full_error_message${C_RESET}" >&2
-        send_notification "$notification_title" "x" \
+        send_notification "Pre-flight Check FAILED: $HOSTNAME" "x" \
             "${NTFY_PRIORITY_FAILURE}" "failure" "$error_message"
         exit "$exit_code"
     }
-    if [[ "$verbosity" == "verbose" ]]; then
-        echo -e "${C_BOLD}--- Running Pre-flight Checks ---${C_RESET}"
-    fi
+    _check_file_perms() {
+        local file="$1" expected="$2" label="$3"
+        local perms
+        perms=$(stat -c %a "$file" 2>/dev/null)
+        if [[ "$perms" != "$expected" ]]; then
+            [[ "$verbosity" == "verbose" ]] && echo -e "[${C_YELLOW} WARN ${C_RESET}]"
+            echo -e "${C_YELLOW}    ⚠️  ${label} has insecure permissions ($perms), should be ${expected}.${C_RESET}"
+            if [[ "${AUTO_FIX_PERMS}" == "true" ]]; then
+                if chmod "$expected" "$file"; then
+                    echo -e "${C_GREEN}    ✅ Automatically corrected permissions to ${expected}.${C_RESET}"
+                else
+                    echo -e "${C_RED}    ❌ Failed to correct permissions.${C_RESET}"
+                fi
+            fi
+        else
+            _pf_ok
+        fi
+    }
+
+    [[ "$verbosity" != "verbose" ]] || echo -e "${C_BOLD}--- Running Pre-flight Checks ---${C_RESET}"
+
     # System Dependencies
-    if [[ "$verbosity" == "verbose" ]]; then
-        echo -e "\n  ${C_DIM}- Checking System Dependencies${C_RESET}"
-        printf "     %-65s" "Required commands (restic, curl, gpg, bzip2, less, flock, jq)..."
-    fi
-    local required_cmds=(restic curl flock jq less gpg bzip2)
-    for cmd in "${required_cmds[@]}"; do
+    _pf_section "Checking System Dependencies"
+    [[ "$verbosity" != "verbose" ]] || printf "     %-65s" "Required commands (restic, curl, gpg, bzip2, less, flock, jq)..."
+    local cmd
+    for cmd in restic curl flock jq less gpg bzip2; do
         if ! command -v "$cmd" &>/dev/null; then
             handle_failure "Required command '$cmd' not found. Try: $MISSING_PKG_HINT" "10"
         fi
     done
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
-    # --- Performance Settings Validation ---
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "\n  ${C_DIM}- Checking Performance Settings${C_RESET}"; fi
-    local numeric_vars=("GOMAXPROCS_LIMIT" "LIMIT_THREADS" "LIMIT_UPLOAD" "SFTP_CONNECTIONS" "MIN_CACHE_SPACE_MB")
+    _pf_ok
+
+    # Performance & Numeric Settings Validation
+    _pf_section "Checking Performance Settings"
+    local numeric_vars=("GOMAXPROCS_LIMIT" "READ_CONCURRENCY" "LIMIT_UPLOAD" "SFTP_CONNECTIONS" "MIN_CACHE_SPACE_MB" "PACK_SIZE" "MAX_LOG_SIZE_MB" "LOG_RETENTION_DAYS" "LOG_LEVEL")
+    local var value
     for var in "${numeric_vars[@]}"; do
-        local value="${!var:-}"
+        value="${!var:-}"
         if [[ -n "$value" ]]; then
-            if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Validating ${var} ('${value}')..."; fi
+            _pf_step "Validating ${var} ('${value}')..."
             if ! [[ "$value" =~ ^[0-9]+$ ]]; then
-                handle_failure "${var} must be a positive integer, but got: '${value}'"
+                handle_failure "${var} must be a non-negative integer, but got: '${value}'"
             fi
-            if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+            _pf_ok
         fi
     done
-    # --- Config Files Existence & Permissions Check ---
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "\n  ${C_DIM}- Checking Configuration Files${C_RESET}"; fi
-    if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Secure permissions on config file (600)..."; fi
-    local perms
-    perms=$(stat -c %a "$CONFIG_FILE" 2>/dev/null)
-    if [[ "$perms" != "600" ]]; then
-        echo -e "[${C_YELLOW} WARN ${C_RESET}]"
-        echo -e "${C_YELLOW}    ⚠️  Configuration file has insecure permissions ($perms), should be 600.${C_RESET}"
-        if [[ "${AUTO_FIX_PERMS}" == "true" ]]; then
-            if chmod 600 "$CONFIG_FILE"; then
-                echo -e "${C_GREEN}    ✅ Automatically corrected permissions to 600.${C_RESET}"
-            else
-                echo -e "${C_RED}    ❌ Failed to correct permissions.${C_RESET}"
-            fi
-        fi
-    else
-        if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
-    fi
 
-    # --- Password File Existence & Permissions Check ---
-    if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Password file ('$RESTIC_PASSWORD_FILE')..."; fi
+    # Config & Password Files Existence & Permissions
+    _pf_section "Checking Configuration Files"
+    _pf_step "Secure permissions on config file (600)..."
+    _check_file_perms "$CONFIG_FILE" "600" "Configuration file"
+
+    _pf_step "Password file ('$RESTIC_PASSWORD_FILE')..."
     if [ ! -r "$RESTIC_PASSWORD_FILE" ]; then
         handle_failure "Password file not found or not readable: $RESTIC_PASSWORD_FILE" "11"
     fi
-    perms=$(stat -c %a "$RESTIC_PASSWORD_FILE" 2>/dev/null)
-    if [[ "$perms" != "400" ]]; then
-        echo -e "[${C_YELLOW} WARN ${C_RESET}]"
-        echo -e "${C_YELLOW}    ⚠️  Password file has insecure permissions ($perms), should be 400.${C_RESET}"
-        if [[ "${AUTO_FIX_PERMS}" == "true" ]]; then
-            if chmod 400 "$RESTIC_PASSWORD_FILE"; then
-                echo -e "${C_GREEN}    ✅ Automatically corrected permissions to 400.${C_RESET}"
-            else
-                echo -e "${C_RED}    ❌ Failed to correct permissions.${C_RESET}"
-            fi
-        fi
-    else
-        if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
-    fi
-    # --- Exclude File Check ---
+    _check_file_perms "$RESTIC_PASSWORD_FILE" "400" "Password file"
+
+    # Exclude & Log File Checks
     if [ -n "${EXCLUDE_FILE:-}" ]; then
-        if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Exclude file ('$EXCLUDE_FILE')..."; fi
+        _pf_step "Exclude file ('$EXCLUDE_FILE')..."
         if [ ! -r "$EXCLUDE_FILE" ]; then
             handle_failure "The specified EXCLUDE_FILE is not readable: ${EXCLUDE_FILE}" "14"
         fi
-        if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+        _pf_ok
     fi
-
-    # --- Log File Check ---
-    if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Log file writability ('$LOG_FILE')..."; fi
+    _pf_step "Log file writability ('$LOG_FILE')..."
     if ! touch "$LOG_FILE" >/dev/null 2>&1; then
         handle_failure "The log file or its directory is not writable: ${LOG_FILE}" "15"
     fi
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+    _pf_ok
 
     # Repository State
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "\n  ${C_DIM}- Checking Repository State${C_RESET}"; fi
-    if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Repository connectivity and credentials..."; fi
+    _pf_section "Checking Repository State"
+    _pf_step "Repository connectivity and credentials..."
     local cat_status=0
-    if restic cat config >/dev/null 2>&1; then
-        cat_status=0
-    else
-        cat_status=$?
-    fi
+    restic cat config >/dev/null 2>&1 || cat_status=$?
     if [ "$cat_status" -ne 0 ]; then
         if [[ "$mode" == "init" ]]; then
-            if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_YELLOW} SKIP ${C_RESET}] (OK for --init mode)"; fi
+            [[ "$verbosity" != "verbose" ]] || echo -e "[${C_YELLOW} SKIP ${C_RESET}] (OK for --init mode)"
             return 0
         fi
         case "$cat_status" in
@@ -1001,9 +947,9 @@ run_preflight_checks() {
             *)  handle_failure "Cannot access repository (exit code $cat_status). Check connectivity or credentials." "12" ;;
         esac
     fi
-    if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+    _pf_ok
     if [[ "$verbosity" == "verbose" ]]; then
-        printf "    %-65s" "Stale repository locks..."
+        _pf_step "Stale repository locks..."
         local lock_info
         lock_info=$(restic list locks 2>/dev/null || true)
         if [ -n "$lock_info" ]; then
@@ -1011,14 +957,15 @@ run_preflight_checks() {
             echo -e "${C_YELLOW}    ⚠️  Stale locks found! This may prevent backups from running.${C_RESET}"
             echo -e "${C_DIM}    Run the --unlock command to remove them.${C_RESET}"
         else
-            echo -e "[${C_GREEN}  OK  ${C_RESET}]"
+            _pf_ok
         fi
     fi
+
     # Disk Space Check for restic cache
     local check_dir="${RESTIC_CACHE_DIR:-/tmp}"
     mkdir -p "$check_dir" 2>/dev/null || true
     if command -v df >/dev/null && command -v awk >/dev/null; then
-        if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Free space check ($check_dir)..."; fi
+        _pf_step "Free space check ($check_dir)..."
         local min_space_mb="${MIN_CACHE_SPACE_MB:-500}"
         if ! [[ "$min_space_mb" =~ ^[0-9]+$ ]] || [ "$min_space_mb" -le 0 ]; then
             handle_failure "MIN_CACHE_SPACE_MB must be a positive integer, got '$min_space_mb'" "16"
@@ -1027,23 +974,24 @@ run_preflight_checks() {
         local available_kb
         available_kb=$(df -k --output=avail "$check_dir" | tail -n1)
         if [[ "$available_kb" -lt "$min_space_kb" ]]; then
-             handle_failure "Insufficient free space in $check_dir. Need >${min_space_mb}MB, found $((available_kb/1024))MB." "16"
+            handle_failure "Insufficient free space in $check_dir. Need >${min_space_mb}MB, found $((available_kb/1024))MB." "16"
         fi
-        if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+        _pf_ok
     fi
+
     # Backup Sources
     if [[ "$mode" == "backup" || "$mode" == "diff" ]]; then
-        if [[ "$verbosity" == "verbose" ]]; then echo -e "\n  ${C_DIM}- Checking Backup Sources${C_RESET}"; fi
-        if ! declare -p BACKUP_SOURCES 2>/dev/null | grep -q "declare -a"; then
+        _pf_section "Checking Backup Sources"
+        if ! _is_array BACKUP_SOURCES; then
             handle_failure "Configuration Error: BACKUP_SOURCES is not a valid array. Example: BACKUP_SOURCES=('/path/one' '/path/two')"
         fi
+        local source
         for source in "${BACKUP_SOURCES[@]}"; do
-            if [[ "$verbosity" == "verbose" ]]; then printf "    %-65s" "Source directory ('$source')..."; fi
-            # Changed -d (directory) to -e (exists) to allow single file backups (v0.40)
+            _pf_step "Source directory ('$source')..."
             if [ ! -e "$source" ] || [ ! -r "$source" ]; then
                 handle_failure "Source path not found or not readable: $source" "13"
             fi
-            if [[ "$verbosity" == "verbose" ]]; then echo -e "[${C_GREEN}  OK  ${C_RESET}]"; fi
+            _pf_ok
         done
     fi
     if [[ "$verbosity" == "quiet" ]]; then
@@ -1057,11 +1005,7 @@ rotate_log() {
     fi
     local max_size_bytes=$(( ${MAX_LOG_SIZE_MB:-10} * 1024 * 1024 ))
     local log_size
-    if command -v stat >/dev/null 2>&1; then
-        log_size=$(stat -f%z "$LOG_FILE" 2>/dev/null || stat -c%s "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
-    else
-        log_size=0
-    fi
+    log_size=$(stat -c%s "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
     if [ "$log_size" -gt "$max_size_bytes" ]; then
         mv "$LOG_FILE" "${LOG_FILE}.$(date +%Y%m%d_%H%M%S)"
         touch "$LOG_FILE"
@@ -1082,6 +1026,19 @@ run_with_priority() {
     else
         "${cmd[@]}"
     fi
+}
+
+_read_hhmm() {
+    local prompt="$1" default_val="$2" out_var="$3" input=""
+    while true; do
+        read -rp "${prompt} [${default_val}]: " input
+        input=${input:-$default_val}
+        if [[ "$input" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            printf -v "$out_var" '%s' "$input"
+            return 0
+        fi
+        echo -e "${C_RED}Invalid format. Please use HH:MM.${C_RESET}"
+    done
 }
 
 run_install_scheduler() {
@@ -1109,28 +1066,16 @@ run_install_scheduler() {
     local systemd_schedule cron_schedule
     case "$schedule_choice" in
         1)
-            local daily_time
-            while true; do
-                read -rp "Enter the time to run the backup (24-hour HH:MM format) [03:00]: " daily_time
-                daily_time=${daily_time:-03:00}
-                if [[ "$daily_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then break; else echo -e "${C_RED}Invalid format. Please use HH:MM.${C_RESET}"; fi
-            done
+            local daily_time=""
+            _read_hhmm "Enter the time to run the backup (24-hour HH:MM format)" "03:00" daily_time
             local hour=${daily_time%%:*} minute=${daily_time##*:}
             systemd_schedule="*-*-* ${hour}:${minute}:00"
             cron_schedule="${minute} ${hour} * * *"
             ;;
         2)
-            local time1 time2
-            while true; do
-                read -rp "Enter the first time (24-hour HH:MM format) [03:00]: " time1
-                time1=${time1:-03:00}
-                if [[ "$time1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then break; else echo -e "${C_RED}Invalid format. Please use HH:MM.${C_RESET}"; fi
-            done
-            while true; do
-                read -rp "Enter the second time (24-hour HH:MM format) [15:30]: " time2
-                time2=${time2:-15:30}
-                if [[ "$time2" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then break; else echo -e "${C_RED}Invalid format. Please use HH:MM.${C_RESET}"; fi
-            done
+            local time1="" time2=""
+            _read_hhmm "Enter the first time (24-hour HH:MM format)" "03:00" time1
+            _read_hhmm "Enter the second time (24-hour HH:MM format)" "15:30" time2
             local hour1=${time1%%:*} min1=${time1##*:}
             local hour2=${time2%%:*} min2=${time2##*:}
             printf -v systemd_schedule "*-*-* %s:%s:00\n*-*-* %s:%s:00" "$hour1" "$min1" "$hour2" "$min2"
@@ -1145,7 +1090,7 @@ run_install_scheduler() {
             else
                 while true; do
                     read -rp "Enter a custom cron expression (e.g., '0 4 * * *'): " cron_schedule
-                    if echo "$cron_schedule" | grep -qE '^([0-9*,/-]+\s){4}[0-9*,/-]+$'; then
+                    if [[ "$cron_schedule" =~ ^([0-9*,/-]+[[:space:]]){4}[0-9*,/-]+$ ]]; then
                         break
                     else
                         echo -e "${C_RED}Invalid format. A cron expression must have 5 fields separated by spaces, using only valid characters (0-9,*,/,-).${C_RESET}"
@@ -1159,19 +1104,18 @@ run_install_scheduler() {
     echo -e "\n${C_BOLD}--- Summary ---${C_RESET}"
     echo -e "  ${C_DIM}Script Path:${C_RESET} $script_path"
     echo -e "  ${C_DIM}Config File:${C_RESET} $CONFIG_FILE"
+    local sched_label="crontab" sched_display="$cron_schedule"
     if [[ "$scheduler_choice" == "1" ]]; then
-        echo -e "  ${C_DIM}Scheduler:${C_RESET}   systemd timer"
-        printf "  ${C_DIM}Schedule:%b\n%s${C_RESET}\n" "${C_RESET}" "$systemd_schedule"
-        echo
-        read -rp "Proceed with installation? (y/n): " confirm
-        if [[ "${confirm,,}" != "y" ]]; then echo "Aborted."; return 1; fi
+        sched_label="systemd timer"
+        sched_display="$systemd_schedule"
+    fi
+    echo -e "  ${C_DIM}Scheduler:${C_RESET}   $sched_label"
+    printf "  ${C_DIM}Schedule:%b\n%s${C_RESET}\n\n" "${C_RESET}" "$sched_display"
+    read -rp "Proceed with installation? (y/n): " confirm
+    if [[ "${confirm,,}" != "y" ]]; then echo "Aborted."; return 1; fi
+    if [[ "$scheduler_choice" == "1" ]]; then
         install_systemd_timer "$script_path" "$systemd_schedule"
     else
-        echo -e "  ${C_DIM}Scheduler:${C_RESET}   crontab"
-        printf "  ${C_DIM}Schedule:%b\n%s${C_RESET}\n" "${C_RESET}" "$cron_schedule"
-        echo
-        read -rp "Proceed with installation? (y/n): " confirm
-        if [[ "${confirm,,}" != "y" ]]; then echo "Aborted."; return 1; fi
         install_crontab "$script_path" "$cron_schedule" "$LOG_FILE"
     fi
 }
@@ -1219,6 +1163,7 @@ EOF
 [Install]
 WantedBy=timers.target
 EOF
+    chmod 644 "$service_file" "$timer_file"
 
     echo "Reloading systemd daemon, enabling and starting timer..."
     if systemctl daemon-reload && systemctl enable --now restic-backup.timer; then
@@ -1334,18 +1279,17 @@ run_uninstall_scheduler() {
     fi
 }
 
-get_verbosity_flags() {
+setup_verbosity_flags() {
     local effective_log_level="${LOG_LEVEL:-1}"
     if [[ "${VERY_VERBOSE_MODE:-false}" == "true" ]]; then
         effective_log_level=3
     elif [[ "${VERBOSE_MODE:-false}" == "true" ]] && [ "$effective_log_level" -lt 2 ]; then
         effective_log_level=2 # Force at least verbose level 2 when --verbose is used
     fi
-    local flags=()
-    [ "$effective_log_level" -le 0 ] && flags+=(--quiet)
-    [ "$effective_log_level" -ge 2 ] && flags+=(--verbose)
-    [ "$effective_log_level" -ge 3 ] && flags+=(--verbose)
-    echo "${flags[@]}"
+    VERBOSITY_FLAGS=()
+    if [ "$effective_log_level" -le 0 ]; then VERBOSITY_FLAGS+=(--quiet); fi
+    if [ "$effective_log_level" -ge 2 ]; then VERBOSITY_FLAGS+=(--verbose); fi
+    if [ "$effective_log_level" -ge 3 ]; then VERBOSITY_FLAGS+=(--verbose); fi
 }
 
 # =================================================================
@@ -1418,7 +1362,7 @@ run_backup() {
     if grep -qE "^snapshot [a-f0-9]+ saved$" "$backup_log" 2>/dev/null; then
         snapshot_id=$(grep -E -o "^snapshot [a-f0-9]+ saved$" "$backup_log" | tail -1 | awk '{print $2}')
     elif [[ "$restic_status" -eq 0 || "$restic_status" -eq 3 ]]; then
-        snapshot_id=$(restic snapshots --latest 1 --json --host "$HOSTNAME" 2>/dev/null | jq -r '.[0].id // empty' 2>/dev/null || true)
+        snapshot_id=$(restic snapshots --latest 1 --json --host "$RESTIC_HOST" 2>/dev/null | jq -r '.[0].id // empty' 2>/dev/null || true)
     fi
 
     local files_new files_changed files_unmodified
@@ -1430,7 +1374,9 @@ run_backup() {
         data_added=$(grep -E "^Added to the repository:" "$backup_log" | tail -1 | awk '{print $5" "$6}' || true)
         data_processed=$(grep -E "^processed [0-9]+ files" "$backup_log" | tail -1 | awk '{print $2" "$3}' | tr -d ',' || true)
     fi
-    cat "$backup_log" >> "$LOG_FILE"
+    if ! _stdout_is_logfile; then
+        cat "$backup_log" >> "$LOG_FILE"
+    fi
     rm -f "$backup_log"
     local end_time; end_time=$(date +%s)
     local duration; duration=$((end_time - start_time))
@@ -1445,6 +1391,14 @@ run_backup() {
         "${data_added:-Not applicable}" \
         "$((duration / 60))" \
         "$((duration % 60))"
+
+    _backup_fatal() {
+        log_message "$1"
+        echo -e "${C_RED}❌ $2${C_RESET}" >&2
+        send_notification "Backup FAILED: $HOSTNAME" "x" "${NTFY_PRIORITY_FAILURE}" "failure" "$3"
+        LAST_OP_STATUS=1
+        return 0
+    }
 
     case "$restic_status" in
         0)
@@ -1466,44 +1420,27 @@ run_backup() {
                     "${NTFY_PRIORITY_WARNING}" "warning" "$warning_msg"
                 return 0
             else
-                log_message "ERROR: Incomplete backup rejected by configuration (exit code 3, Snapshot: ${snapshot_id:-N/A})"
-                echo -e "${C_RED}❌ Backup failed: some files could not be read (exit code 3, Snapshot: ${snapshot_id:-N/A})${C_RESET}" >&2
                 local failure_msg
                 printf -v failure_msg "Backup failed: Some files were unreadable (exit code 3). Incomplete snapshot: %s was created." \
                     "${snapshot_id:-N/A}"
-                send_notification "Backup FAILED: $HOSTNAME" "x" \
-                    "${NTFY_PRIORITY_FAILURE}" "failure" "$failure_msg"
-                return 1
+                _backup_fatal \
+                    "ERROR: Incomplete backup rejected by configuration (exit code 3, Snapshot: ${snapshot_id:-N/A})" \
+                    "Backup failed: some files could not be read (exit code 3, Snapshot: ${snapshot_id:-N/A})" \
+                    "$failure_msg"
             fi
             ;;
-        10)
-            log_message "FATAL: Repository does not exist (exit code 10)"
-            echo -e "${C_RED}❌ Repository does not exist. Check repository path or run --init.${C_RESET}" >&2
-            send_notification "Backup FAILED: $HOSTNAME" "x" \
-                "${NTFY_PRIORITY_FAILURE}" "failure" "Repository does not exist (exit code 10). Check repository path."
-            return 1
-            ;;
-        11)
-            log_message "FATAL: Repository is already locked (exit code 11)"
-            echo -e "${C_RED}❌ Repository is locked by another process (exit code 11). Run --unlock if stale.${C_RESET}" >&2
-            send_notification "Backup FAILED: $HOSTNAME" "x" \
-                "${NTFY_PRIORITY_FAILURE}" "failure" "Repository is locked by another process (exit code 11)."
-            return 1
-            ;;
-        12)
-            log_message "FATAL: Incorrect repository password (exit code 12)"
-            echo -e "${C_RED}❌ Incorrect password for repository (exit code 12).${C_RESET}" >&2
-            send_notification "Backup FAILED: $HOSTNAME" "x" \
-                "${NTFY_PRIORITY_FAILURE}" "failure" "Incorrect repository password (exit code 12)."
-            return 1
-            ;;
-        *)
-            log_message "ERROR: Backup failed with exit code $restic_status"
-            echo -e "${C_RED}❌ Backup failed (exit code $restic_status)${C_RESET}" >&2
-            send_notification "Backup FAILED: $HOSTNAME" "x" \
-                "${NTFY_PRIORITY_FAILURE}" "failure" "Backup failed (exit code $restic_status) after $((duration / 60))m ${duration % 60}s"
-            return 1
-            ;;
+        10) _backup_fatal "FATAL: Repository does not exist (exit code 10)" \
+                "Repository does not exist. Check repository path or run --init." \
+                "Repository does not exist (exit code 10). Check repository path." ;;
+        11) _backup_fatal "FATAL: Repository is already locked (exit code 11)" \
+                "Repository is locked by another process (exit code 11). Run --unlock if stale." \
+                "Repository is locked by another process (exit code 11)." ;;
+        12) _backup_fatal "FATAL: Incorrect repository password (exit code 12)" \
+                "Incorrect password for repository (exit code 12)." \
+                "Incorrect repository password (exit code 12)." ;;
+        *)  _backup_fatal "ERROR: Backup failed with exit code $restic_status" \
+                "Backup failed (exit code $restic_status)" \
+                "Backup failed (exit code $restic_status) after $((duration / 60))m $((duration % 60))s" ;;
     esac
 }
 
@@ -1511,9 +1448,9 @@ run_forget() {
     echo -e "${C_BOLD}--- Cleaning Old Snapshots ---${C_RESET}"
     log_message "Running retention policy"
     local forget_cmd=(restic)
-    local -a v_flags
-    read -ra v_flags <<< "$(get_verbosity_flags)"
-    forget_cmd+=("${v_flags[@]}")
+    if (( ${#VERBOSITY_FLAGS[@]} > 0 )); then
+        forget_cmd+=("${VERBOSITY_FLAGS[@]}")
+    fi
     forget_cmd+=(forget)
     # Count-based retention
     [ -n "${KEEP_LAST:-}" ] && forget_cmd+=(--keep-last "$KEEP_LAST")
@@ -1531,10 +1468,10 @@ run_forget() {
     if [ "${FORGET_GROUP_BY+set}" = "set" ]; then
         forget_cmd+=(--group-by "$FORGET_GROUP_BY")
     fi
-    [ "${FORGET_HOST_ONLY:-false}" = "true" ] && forget_cmd+=(--host "$HOSTNAME")
+    [ "${FORGET_HOST_ONLY:-false}" = "true" ] && forget_cmd+=(--host "$RESTIC_HOST")
     [ -n "${FORGET_TAG:-}" ] && forget_cmd+=(--tag "$FORGET_TAG")
     [ "${PRUNE_AFTER_FORGET:-true}" = "true" ] && forget_cmd+=(--prune)
-    if run_with_priority "${forget_cmd[@]}" 2>&1 | tee -a "$LOG_FILE"; then
+    if _run_and_log run_with_priority "${forget_cmd[@]}"; then
         log_message "Retention policy applied successfully"
         echo -e "${C_GREEN}✅ Old snapshots cleaned${C_RESET}"
     else
@@ -1559,14 +1496,32 @@ run_cache_cleanup() {
 }
 
 run_check() {
+    local check_type="${1:-standard}"
+    local check_cmd=(restic check)
+    if [[ "$check_type" == "full" ]]; then
+        echo -e "${C_BOLD}--- Checking Repository Integrity (Full Data Scan) ---${C_RESET}"
+        echo -e "${C_YELLOW}⚠️  This will read ALL data and may be slow and consume significant bandwidth.${C_RESET}"
+        log_message "Running FULL integrity check (--read-data)"
+        check_cmd+=(--read-data)
+        if _run_and_log run_with_priority "${check_cmd[@]}"; then
+            log_message "Full integrity check passed"
+            echo -e "${C_GREEN}✅ Repository integrity OK (Full data scan complete).${C_RESET}"
+        else
+            log_message "CRITICAL: Full integrity check FAILED"
+            echo -e "${C_RED}❌ CRITICAL: Full integrity check FAILED.${C_RESET}" >&2
+            send_notification "Repository Check FAILED: $HOSTNAME" "x" \
+                "${NTFY_PRIORITY_FAILURE}" "failure" "CRITICAL: A full repository integrity check (--read-data) has failed!"
+        fi
+        return 0
+    fi
+
     echo -e "${C_BOLD}--- Checking Repository Integrity ---${C_RESET}"
     log_message "Running integrity check"
-    local check_cmd=(restic check)
     local mode="${CHECK_MODE:-fast}"
     if [[ "$mode" == "subset" ]]; then
         check_cmd+=(--read-data-subset="${CHECK_SUBSET_PCT:-5%}")
     fi
-    if run_with_priority "${check_cmd[@]}" 2>&1 | tee -a "$LOG_FILE"; then
+    if _run_and_log run_with_priority "${check_cmd[@]}"; then
         log_message "Integrity check passed ($mode)"
         echo -e "${C_GREEN}✅ Repository integrity OK ($mode)${C_RESET}"
     else
@@ -1574,21 +1529,6 @@ run_check() {
         echo -e "${C_YELLOW}⚠️ Integrity check failed ($mode)${C_RESET}" >&2
         send_notification "Repository Warning: $HOSTNAME" "warning" \
             "${NTFY_PRIORITY_WARNING}" "warning" "Repository integrity check failed ($mode)"
-    fi
-}
-
-run_check_full() {
-    echo -e "${C_BOLD}--- Checking Repository Integrity (Full Data Scan) ---${C_RESET}"
-    echo -e "${C_YELLOW}⚠️  This will read ALL data and may be slow and consume significant bandwidth.${C_RESET}"
-    log_message "Running FULL integrity check (--read-data)"
-    if restic check --read-data 2>&1 | tee -a "$LOG_FILE"; then
-        log_message "Full integrity check passed"
-        echo -e "${C_GREEN}✅ Repository integrity OK (Full data scan complete).${C_RESET}"
-    else
-        log_message "CRITICAL: Full integrity check FAILED"
-        echo -e "${C_RED}❌ CRITICAL: Full integrity check FAILED.${C_RESET}" >&2
-        send_notification "Repository Check FAILED: $HOSTNAME" "x" \
-            "${NTFY_PRIORITY_FAILURE}" "failure" "CRITICAL: A full repository integrity check (--read-data) has failed!"
     fi
 }
 
@@ -1616,12 +1556,24 @@ run_restore() {
     #--- Dangerous Restore Confirmation ---
     local -a critical_dirs=("/" "/bin" "/boot" "/dev" "/etc" "/lib" "/lib64" "/proc" "/root" "/run" "/sbin" "/sys" "/usr" "/var/lib" "/var/log")
     if [[ -n "${ADDITIONAL_CRITICAL_DIRS:-}" ]]; then
+        local -a additional_dirs=()
         read -ra additional_dirs <<< "$ADDITIONAL_CRITICAL_DIRS"
         critical_dirs+=("${additional_dirs[@]}")
     fi
-    local is_critical=false
+    local norm_dest real_dest norm_dir real_dir is_critical=false
+    norm_dest=$(_normalize_path "$restore_dest")
+    real_dest=$(realpath -m "$restore_dest" 2>/dev/null || printf '%s' "$norm_dest")
     for dir in "${critical_dirs[@]}"; do
-        if [[ "$restore_dest" == "$dir" || "$restore_dest" == "$dir"/* ]]; then
+        norm_dir=$(_normalize_path "$dir")
+        real_dir=$(realpath -m "$dir" 2>/dev/null || printf '%s' "$norm_dir")
+        if [[ "$norm_dir" == "/" ]]; then
+            if [[ "$norm_dest" == "/" || "$real_dest" == "/" ]]; then
+                is_critical=true
+                break
+            fi
+        elif [[ "$norm_dest" == "$norm_dir" || "$norm_dest" == "$norm_dir"/* ||
+                "$real_dest" == "$real_dir" || "$real_dest" == "$real_dir"/* ||
+                "$real_dest" == "$norm_dir" || "$real_dest" == "$norm_dir"/* ]]; then
             is_critical=true
             break
         fi
@@ -1643,26 +1595,14 @@ run_restore() {
     echo "  2) Auto-fix ownership to directory owner (Best for standard user files in /home)"
     echo "  3) Preserve exact raw backup UIDs/GIDs (Required for Docker/Databases)"
     read -rp "Enter choice [1]: " ownership_choice
-    ownership_choice=${ownership_choice:-1}
     local ownership_flag=()
-    case "$ownership_choice" in
-        1)
-            ownership_flag=(--ownership-by-name)
-            SKIP_OWNERSHIP_FIX=true
-            echo -e "${C_CYAN}ℹ️  Ownership will be mapped by username and groupname.${C_RESET}"
-            ;;
-        2)
-            SKIP_OWNERSHIP_FIX=false
-            echo -e "${C_CYAN}ℹ️  Auto-fixing home directory ownership after restore.${C_RESET}"
-            ;;
-        3)
-            SKIP_OWNERSHIP_FIX=true
-            echo -e "${C_CYAN}ℹ️  Preserving raw backup UIDs/GIDs.${C_RESET}"
-            ;;
-        *)
-            ownership_flag=(--ownership-by-name)
-            SKIP_OWNERSHIP_FIX=true
-            ;;
+    case "${ownership_choice:-1}" in
+        2) SKIP_OWNERSHIP_FIX=false
+           echo -e "${C_CYAN}ℹ️  Auto-fixing home directory ownership after restore.${C_RESET}" ;;
+        3) SKIP_OWNERSHIP_FIX=true
+           echo -e "${C_CYAN}ℹ️  Preserving raw backup UIDs/GIDs.${C_RESET}" ;;
+        *) ownership_flag=(--ownership-by-name); SKIP_OWNERSHIP_FIX=true
+           echo -e "${C_CYAN}ℹ️  Ownership will be mapped by username and groupname.${C_RESET}" ;;
     esac
 
     echo -e "\n${C_YELLOW}Overwrite Strategy:${C_RESET}"
@@ -1671,13 +1611,11 @@ run_restore() {
     echo "  3) Only overwrite if snapshot is newer (--overwrite if-newer)"
     echo "  4) Never overwrite existing files (--overwrite never)"
     read -rp "Enter choice [1]: " overwrite_choice
-    overwrite_choice=${overwrite_choice:-1}
-    local overwrite_flag=()
-    case "$overwrite_choice" in
+    local overwrite_flag=(--overwrite always)
+    case "${overwrite_choice:-1}" in
         2) overwrite_flag=(--overwrite if-changed) ;;
         3) overwrite_flag=(--overwrite if-newer) ;;
         4) overwrite_flag=(--overwrite never) ;;
-        *) overwrite_flag=(--overwrite always) ;;
     esac
 
     read -rp "Verify restored file integrity against repository hashes after extraction? (y/n) [n]: " verify_confirm
@@ -1750,21 +1688,28 @@ run_restore() {
 }
 
 _handle_restore_ownership() {
-    local restore_dest="$1"
+    local restore_dest
+    restore_dest=$(_normalize_path "$1")
     local dest_user=""
     if [[ "$restore_dest" == /home/* ]]; then
-        dest_user=$(stat -c %U "$(dirname "$restore_dest")" 2>/dev/null || echo "${restore_dest#/home/}" | cut -d/ -f1)
+        local home_sub="${restore_dest#/home/}"
+        home_sub="${home_sub%%/*}"
+        if [[ -n "$home_sub" ]]; then
+            dest_user=$(stat -c %U "/home/$home_sub" 2>/dev/null || printf '%s' "$home_sub")
+        fi
     fi
     if [[ -n "$dest_user" ]] && id -u "$dest_user" &>/dev/null; then
+        local dest_group
+        dest_group=$(id -gn "$dest_user" 2>/dev/null) || dest_group="$dest_user"
         if [ -d "$restore_dest" ]; then
-            chown "$dest_user:$dest_user" "$restore_dest"
+            chown "${dest_user}:${dest_group}" "$restore_dest" || log_message "WARNING: Failed to chown $restore_dest"
         fi
         if [[ "${SKIP_OWNERSHIP_FIX:-false}" == "true" ]]; then
             log_message "Exact ownership requested: Fixed access to $restore_dest, but preserved raw IDs inside."
             return 0
         fi
         log_message "Home directory detected. Recursively setting ownership to '$dest_user'."
-        if chown -R "${dest_user}:${dest_user}" "$restore_dest"; then
+        if chown -R "${dest_user}:${dest_group}" "$restore_dest"; then
             log_message "Successfully changed ownership of $restore_dest to $dest_user"
         else
             log_message "WARNING: Failed to change ownership of $restore_dest. Check permissions."
@@ -1778,9 +1723,9 @@ _run_restore_command() {
     shift 2
     mkdir -p "$restore_dest"
     local restic_cmd=(restic)
-    local -a v_flags
-    read -ra v_flags <<< "$(get_verbosity_flags)"
-    restic_cmd+=("${v_flags[@]}")
+    if (( ${#VERBOSITY_FLAGS[@]} > 0 )); then
+        restic_cmd+=("${VERBOSITY_FLAGS[@]}")
+    fi
     restic_cmd+=(restore "$snapshot_id" --target "$restore_dest")
     if [ $# -gt 0 ]; then
         for path in "$@"; do
@@ -1799,11 +1744,11 @@ run_background_restore() {
     local snapshot_id="${1:?--background-restore requires a snapshot ID}"
     local restore_dest="${2:?--background-restore requires a destination path}"
     if [[ "$snapshot_id" == "latest" ]]; then
-        if ! restic snapshots --json | jq 'length > 0' | grep -q true; then
+        snapshot_id=$(restic snapshots --latest 1 --json | jq -r '.[0].id // empty')
+        if [[ -z "$snapshot_id" ]]; then
             echo -e "${C_RED}Error: No snapshots exist in the repository. Cannot restore 'latest'. Aborting.${C_RESET}" >&2
             exit 1
         fi
-        snapshot_id=$(restic snapshots --latest 1 --json | jq -r '.[0].id')
     fi
     if [[ -z "$restore_dest" || "$restore_dest" != /* ]]; then
         echo -e "${C_RED}Error: Destination must be a non-empty, absolute path. Aborting.${C_RESET}" >&2
@@ -1813,8 +1758,10 @@ run_background_restore() {
     echo "Restore job started. Details will be logged to: ${restore_log}"
     log_message "Starting background restore of snapshot ${snapshot_id} to ${restore_dest}. See ${restore_log} for details."
     (
+        trap '' HUP
+        trap - ERR EXIT
         local start_time; start_time=$(date +%s)
-        if _run_restore_command "$@"; then
+        if _run_restore_command "$snapshot_id" "$restore_dest" "${@:3}"; then
             local end_time; end_time=$(date +%s)
             local duration=$((end_time - start_time))
             _handle_restore_ownership "$restore_dest"
@@ -1829,7 +1776,7 @@ run_background_restore() {
             send_notification "Restore FAILED: $HOSTNAME" "x" \
                 "${NTFY_PRIORITY_FAILURE}" "failure" "Failed to restore snapshot ${snapshot_id:0:8} to ${restore_dest}. Check log: ${restore_log}"
         fi
-    ) > "$restore_log" 2>&1 &
+    ) </dev/null >"$restore_log" 2>&1 &
     echo -e "${C_GREEN}✅ Restore job launched in the background. You will receive a notification upon completion.${C_RESET}"
 }
 
@@ -1841,12 +1788,11 @@ run_sync_restore() {
         log_message "Sync-restore SUCCESS."
         send_notification "Sync Restore SUCCESS: $HOSTNAME" "white_check_mark" \
             "${NTFY_PRIORITY_SUCCESS}" "success" "Successfully completed synchronous restore."
-        return 0
     else
         log_message "Sync-restore FAILED."
         send_notification "Sync Restore FAILED: $HOSTNAME" "x" \
             "${NTFY_PRIORITY_FAILURE}" "failure" "Synchronous restore failed. Check the logs for details."
-        return 1
+        LAST_OP_STATUS=1
     fi
 }
 
@@ -1913,9 +1859,13 @@ recovery_kit() {
         echo -e "${C_RED}Error: Password file is empty: $RESTIC_PASSWORD_FILE${C_RESET}" >&2
         return 1
     fi
-    local recovery_file backup_sources_str
+    local recovery_file backup_sources_str quoted_repo quoted_pass quoted_host quoted_sources
     recovery_file="${SCRIPT_DIR}/restic-recovery-kit-${HOSTNAME}-$(date +%Y%m%d).sh"
     backup_sources_str="${BACKUP_SOURCES[*]}"
+    printf -v quoted_repo '%q' "$RESTIC_REPOSITORY"
+    printf -v quoted_pass '%q' "$recovery_pass"
+    printf -v quoted_host '%q' "$HOSTNAME"
+    printf -v quoted_sources '%q' "$backup_sources_str"
     local tmpfile
     tmpfile=$(mktemp) || {
         echo -e "${C_RED}ERROR: Could not create temporary file for recovery kit.${C_RESET}" >&2
@@ -1953,15 +1903,14 @@ recovery_kit() {
 # 5. Restore your data.
 
 # --- Embedded Configuration ---
-export RESTIC_REPOSITORY="${RESTIC_REPOSITORY}"
-export RESTIC_PASSWORD="${recovery_pass}"
+export RESTIC_REPOSITORY=${quoted_repo}
+export RESTIC_PASSWORD=${quoted_pass}
 
 # --- Repository Info (for reference) ---
 echo "--- Repository Information ---"
-echo "Repository: \$RESTIC_REPOSITORY"
-echo "Backed up host: $HOSTNAME"
-echo "Original backup sources: ${backup_sources_str}"
-echo ""
+printf 'Repository: %s\n' "\$RESTIC_REPOSITORY"
+printf 'Backed up host: %s\n' ${quoted_host}
+printf 'Original backup sources: %s\n\n' ${quoted_sources}
 
 # --- Example Commands ---
 echo "--- Listing Snapshots (run 'restic snapshots') ---"
@@ -1991,46 +1940,33 @@ VERBOSE_MODE=false
 VERY_VERBOSE_MODE=false
 SKIP_OWNERSHIP_FIX=false
 USE_FALLBACK=false
+LAST_OP_STATUS=0
 AUTO_FIX_PERMS=${AUTO_FIX_PERMS:-false}
 while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --verbose)
-      VERBOSE_MODE=true
-      shift
-      ;;
-    --very-verbose)
-      VERBOSE_MODE=true
-      VERY_VERBOSE_MODE=true
-      shift
-      ;;
-    --fallback)
-      USE_FALLBACK=true
-      shift
-      ;;
-    --exact-ownership)
-      SKIP_OWNERSHIP_FIX=true
-      shift
-      ;;
-    --fix-permissions)
-      if ! [ -t 0 ]; then
-        echo -e "${C_RED}ERROR: The --fix-permissions flag can only be used in an interactive session.${C_RESET}" >&2
-        exit 1
-      fi
-      AUTO_FIX_PERMS=true
-      shift
-      ;;
-    --)
-      shift
-      break
-      ;;
-    *)
-      break
-      ;;
-  esac
+    case "$1" in
+        --verbose)         VERBOSE_MODE=true; shift ;;
+        --very-verbose)    VERBOSE_MODE=true; VERY_VERBOSE_MODE=true; shift ;;
+        --fallback)        USE_FALLBACK=true; shift ;;
+        --exact-ownership) SKIP_OWNERSHIP_FIX=true; shift ;;
+        --fix-permissions)
+            if ! [ -t 0 ]; then
+                echo -e "${C_RED}ERROR: The --fix-permissions flag can only be used in an interactive session.${C_RESET}" >&2
+                exit 1
+            fi
+            AUTO_FIX_PERMS=true; shift ;;
+        --) shift; break ;;
+        *)  break ;;
+    esac
 done
 
+# 1b. Keep stdout clean for --dump (route UI output to stderr, file data to fd 3).
+if [[ "${1:-}" == "--dump" ]]; then
+    exec 3>&1 1>&2
+    DUMP_OUT_FD=3
+fi
+
 # 2. Set traps.
-trap 'handle_crash $LINENO' ERR
+trap 'handle_crash $LINENO "$BASH_COMMAND"' ERR
 trap cleanup EXIT
 
 # 3. Acquire the lock.
@@ -2039,132 +1975,64 @@ if ! flock -n 200; then
     echo -e "${C_RED}Another backup is already running${C_RESET}" >&2
     exit 5
 fi
-LOCK_FD=200
 
-# 4. After lock, it's safe to run updates.
+# 4. After lock, it's safe to run updates (skip on --dump to avoid delay/prompts).
 detect_distro
-check_for_script_update
-check_and_install_restic
+if [[ "${1:-}" != "--dump" ]]; then
+    check_for_script_update
+    check_and_install_restic
+fi
 
 # 5. Prepare the environment and run final pre-flight checks.
 setup_environment
 rotate_log
 
-# Handle the --fix-permissions and AUTO_FIX_PERMS config for non-interactive mode
-if [[ "${AUTO_FIX_PERMS}" == "true" ]]; then
-    if ! [ -t 1 ]; then
-        log_message "AUTO_FIX_PERMS=true ignored in non-interactive mode for safety."
-        echo -e "${C_YELLOW}WARNING: AUTO_FIX_PERMS is enabled but ignored in non-interactive mode for safety.${C_RESET}"
-        AUTO_FIX_PERMS=false
-    fi
+if [[ "${AUTO_FIX_PERMS}" == "true" ]] && ! [ -t 1 ]; then
+    log_message "AUTO_FIX_PERMS=true ignored in non-interactive mode for safety."
+    echo -e "${C_YELLOW}WARNING: AUTO_FIX_PERMS is enabled but ignored in non-interactive mode for safety.${C_RESET}"
+    AUTO_FIX_PERMS=false
 fi
 
 # 6. Execute the requested command.
 case "${1:-}" in
-    --install-scheduler)
-        run_install_scheduler
-        ;;
-    --uninstall-scheduler)
-        run_uninstall_scheduler
-        ;;
-    --init)
-        run_preflight_checks "init" "quiet"
-        init_repository
-        ;;
+    --install-scheduler)   run_install_scheduler ;;
+    --uninstall-scheduler) run_uninstall_scheduler ;;
+    --init)                run_preflight_checks "init" "quiet"; init_repository ;;
+    --test)
+        echo -e "${C_BOLD}--- Test Mode ---${C_RESET}"
+        run_preflight_checks "backup" "verbose"
+        echo -e "${C_GREEN}✅ All tests passed${C_RESET}" ;;
     --dry-run)
         echo -e "${C_BOLD}--- Dry Run Mode ---${C_RESET}"
         run_preflight_checks "backup" "quiet"
         backup_cmd=()
         mapfile -t backup_cmd < <(build_backup_command)
         backup_cmd+=(--dry-run)
-        run_with_priority "${backup_cmd[@]}"
-        ;;
-    --test)
-        echo -e "${C_BOLD}--- Test Mode ---${C_RESET}"
-        run_preflight_checks "backup" "verbose"
-        echo -e "${C_GREEN}✅ All tests passed${C_RESET}"
-        ;;
-    --recovery-kit)
-        run_preflight_checks "backup" "quiet"
-        recovery_kit
-        ;;
-    --snapshots)
-        run_preflight_checks "backup" "quiet"
-        run_snapshots
-        ;;
-    --ls)
-        run_preflight_checks "backup" "quiet"
-        shift
-        run_ls "$@"
-        ;;
-    --restore)
-        run_preflight_checks "restore" "quiet"
-        run_restore
-        ;;
-    --dump)
-        run_preflight_checks "restore" "quiet"
-        shift
-        run_dump "$@"
-        ;;
-    --background-restore)
-        shift
-        run_preflight_checks "restore" "quiet"
-        run_background_restore "$@"
-        ;;
+        run_with_priority "${backup_cmd[@]}" ;;
+    --recovery-kit)        run_preflight_checks "backup" "quiet"; recovery_kit ;;
+    --snapshots)           run_preflight_checks "backup" "quiet"; run_snapshots ;;
+    --snapshots-delete)    run_preflight_checks "backup" "quiet"; run_snapshots_delete ;;
+    --stats)               run_preflight_checks "backup" "quiet"; run_stats ;;
+    --check)               run_preflight_checks "backup" "quiet"; run_check ;;
+    --check-full)          run_preflight_checks "backup" "quiet"; run_check "full" ;;
+    --forget)              run_preflight_checks "backup" "quiet"; run_forget ;;
+    --cache-cleanup)       run_preflight_checks "cache" "quiet"; run_cache_cleanup ;;
+    --diff)                run_preflight_checks "diff" "quiet"; run_diff ;;
+    --unlock)              run_preflight_checks "unlock" "quiet"; run_unlock ;;
+    --restore)             run_preflight_checks "restore" "quiet"; run_restore ;;
+    --ls)                  run_preflight_checks "backup" "quiet"; shift; run_ls "$@" ;;
+    --find)                run_preflight_checks "backup" "quiet"; shift; run_find "$@" ;;
+    --dump)                run_preflight_checks "restore" "quiet"; shift; run_dump "$@" ;;
+    --background-restore)  shift; run_preflight_checks "restore" "quiet"; run_background_restore "$@" ;;
     --sync-restore)
         shift
         run_preflight_checks "restore" "quiet"
         log_message "=== Starting sync-restore run ==="
-        restore_exit_code=0
-        if ! run_sync_restore "$@"; then
-            restore_exit_code=1
-        fi
+        LAST_OP_STATUS=0
+        run_sync_restore "$@"
         log_message "=== Sync-restore run completed ==="
-        # --- Ping Healthchecks.io (Success or Failure) ---
-        if [ "$restore_exit_code" -eq 0 ] && [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
-            curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}" >/dev/null 2>>"$LOG_FILE"
-        elif [ "$restore_exit_code" -ne 0 ] && [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
-            curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}/fail" >/dev/null 2>>"$LOG_FILE"
-        fi
-        exit "$restore_exit_code"
-        ;;
-    --check)
-        run_preflight_checks "backup" "quiet"
-        run_check
-        ;;
-    --check-full)
-        run_preflight_checks "backup" "quiet"
-        run_check_full
-        ;;
-    --forget)
-        run_preflight_checks "backup" "quiet"
-        run_forget
-        ;;
-    --cache-cleanup)
-        run_preflight_checks "cache" "quiet"
-        run_cache_cleanup
-        ;;
-    --diff)
-        run_preflight_checks "diff" "quiet"
-        run_diff
-        ;;
-    --snapshots-delete)
-        run_preflight_checks "backup" "quiet"
-        run_snapshots_delete
-        ;;
-    --find)
-        run_preflight_checks "backup" "quiet"
-        shift
-        run_find "$@"
-        ;;
-    --stats)
-        run_preflight_checks "backup" "quiet"
-        run_stats
-        ;;
-    --unlock)
-        run_preflight_checks "unlock" "quiet"
-        run_unlock
-        ;;
+        ping_healthchecks "$LAST_OP_STATUS"
+        exit "$LAST_OP_STATUS" ;;
     *)
         if [ -n "${1:-}" ]; then
             echo -e "${C_RED}Error: Unknown command '$1'${C_RESET}\n" >&2
@@ -2173,41 +2041,18 @@ case "${1:-}" in
         fi
         run_preflight_checks "backup" "quiet"
         log_message "=== Starting backup run ==="
-
-        backup_exit_code=0
-        if ! run_backup; then
-            backup_exit_code=1
-        fi
-
-        if [ "$backup_exit_code" -eq 0 ]; then
+        LAST_OP_STATUS=0
+        run_backup
+        if [ "$LAST_OP_STATUS" -eq 0 ]; then
             run_forget
             if [ "${CHECK_AFTER_BACKUP:-false}" = "true" ]; then
                 run_check
             fi
         fi
-
         log_message "=== Backup run completed ==="
-
-        # --- Ping Healthchecks.io (Success or Failure) ---
-        if [ "$backup_exit_code" -eq 0 ] && [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
-            log_message "Pinging Healthchecks.io to signal successful run."
-            if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}" >/dev/null 2>>"$LOG_FILE"; then
-                log_message "WARNING: Healthchecks.io success ping failed."
-                send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
-                    "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io after successful backup."
-            fi
-        elif [ "$backup_exit_code" -ne 0 ] && [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
-            log_message "Pinging Healthchecks.io with failure signal."
-            if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}/fail" >/dev/null 2>>"$LOG_FILE"; then
-                log_message "WARNING: Healthchecks.io failure ping failed."
-                send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
-                    "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io /fail endpoint after backup failure."
-            fi
-        fi
-
-        # Exit with the correct code to signal success or failure to the scheduler
-        if [ "$backup_exit_code" -ne 0 ]; then
-            exit "$backup_exit_code"
+        ping_healthchecks "$LAST_OP_STATUS"
+        if [ "$LAST_OP_STATUS" -ne 0 ]; then
+            exit "$LAST_OP_STATUS"
         fi
         ;;
 esac
