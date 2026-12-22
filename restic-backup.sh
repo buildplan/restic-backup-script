@@ -134,7 +134,8 @@ import_restic_key() {
     fi
     echo "Restic PGP key not found. Attempting import..."
     echo "Attempting direct download from restic.net..."
-    if curl -fsSL --max-time 15 "https://restic.net/gpg-key-alex.asc" 2>/dev/null | gpg --import >/dev/null 2>&1; then
+    if curl -fsSL --max-time 15 "https://restic.net/gpg-key-alex.asc" 2>/dev/null | gpg --import >/dev/null 2>&1 &&
+       gpg --list-keys "$fpr" >/dev/null 2>&1; then
         echo "Key imported successfully via direct download."
         return 0
     fi
@@ -209,7 +210,7 @@ check_and_install_restic() {
     release_notes=$(jq -r '.body // empty' <<<"$release_info" 2>/dev/null) || release_notes=""
     display_update_info "Restic" "$local_version" "$latest_version" "$release_notes"
 
-    if [ -t 1 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
         read -rp "Would you like to download and install it? (y/n): " confirm
         if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" ]]; then
             echo "Skipping installation."
@@ -784,7 +785,7 @@ send_notification() {
 }
 
 ping_healthchecks() {
-    local run_status="$1"
+    local run_status="$1" label="${2:-backup}"
     if [[ -z "${HEALTHCHECKS_URL:-}" ]]; then
         return 0
     fi
@@ -793,14 +794,14 @@ ping_healthchecks() {
         if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}" >/dev/null 2>>"$LOG_FILE"; then
             log_message "WARNING: Healthchecks.io success ping failed."
             send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
-                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io after successful backup."
+                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io after successful ${label}."
         fi
     else
         log_message "Pinging Healthchecks.io with failure signal."
         if ! curl -fsS -m 15 --retry 3 "${HEALTHCHECKS_URL}/fail" >/dev/null 2>>"$LOG_FILE"; then
             log_message "WARNING: Healthchecks.io failure ping failed."
             send_notification "Healthchecks Ping Failed: $HOSTNAME" "warning" \
-                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io /fail endpoint after backup failure."
+                "${NTFY_PRIORITY_WARNING}" "warning" "Failed to ping Healthchecks.io /fail endpoint after ${label} failure."
         fi
     fi
 }
@@ -1199,7 +1200,7 @@ install_crontab() {
                     echo -e "${C_DIM}Skipping duplicate schedule: $schedule_line${C_RESET}"
                 else
                     echo "$full_command_line >> \"$log_file\" 2>&1" >> "$cron_file"
-                    ((new_jobs_added++))
+                    ((++new_jobs_added))
                 fi
             fi
         done <<< "$schedule"
@@ -2031,7 +2032,7 @@ case "${1:-}" in
         LAST_OP_STATUS=0
         run_sync_restore "$@"
         log_message "=== Sync-restore run completed ==="
-        ping_healthchecks "$LAST_OP_STATUS"
+        ping_healthchecks "$LAST_OP_STATUS" "sync-restore"
         exit "$LAST_OP_STATUS" ;;
     *)
         if [ -n "${1:-}" ]; then
